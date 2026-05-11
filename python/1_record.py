@@ -86,6 +86,11 @@ class LiveBuffer:
         with self._lock:
             return list(self._buf[-n:])
 
+    def clear(self):
+        """Atomically discard all buffered rows without returning them."""
+        with self._lock:
+            self._buf = []
+
     def drain(self) -> list[dict]:
         with self._lock:
             data, self._buf = self._buf, []
@@ -99,10 +104,10 @@ def make_csv_header() -> str:
     return ','.join(cols)
 
 
-def make_csv_row(row: dict, label: str) -> str:
+def make_csv_row(row: dict) -> str:
     vals = [
         str(row['t']),
-        label,
+        row.get('_label', 'idle'),
         *[f"{row['p'][i]:.6f}" for i in range(6)],
         *[f"{row['a'][i]:.6f}" for i in range(6)],
     ]
@@ -209,11 +214,11 @@ def run(args):
                         rows = buffer.drain()
                         with open(csv_path, 'a', encoding='utf-8') as f:
                             for row in rows:
-                                f.write(make_csv_row(row, current_label) + '\n')
+                                f.write(make_csv_row(row) + '\n')
                         sample_counts[current_label] += len(rows)
                         print(f"\n  ■ Stopped. Saved {len(rows)} rows for '{current_label}'.")
                         print(f"  Session totals: {dict(sample_counts)}")
-                        buffer = LiveBuffer()  # fresh buffer
+                        buffer.clear()
                     else:
                         # Start
                         serial_utils.send_command(ser, CMD_START)
@@ -231,7 +236,7 @@ def run(args):
         rows = buffer.drain()
         with open(csv_path, 'a', encoding='utf-8') as f:
             for row in rows:
-                f.write(make_csv_row(row, current_label) + '\n')
+                f.write(make_csv_row(row) + '\n')
         sample_counts[current_label] += len(rows)
 
     ser.close()

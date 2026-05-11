@@ -129,10 +129,13 @@ bool setupTFLite() {
     (void)status; // suppress unused warning
 
     // Build interpreter
-    static const tflite::Model model = tflite::GetModel(ACTIVE_MODEL_BYTES);
-    if (model.error() != nullptr) {
-        Serial.print("[ERROR] TFLite model error: ");
-        Serial.println(model.error()->c_str());
+    const tflite::Model* model = tflite::GetModel(ACTIVE_MODEL_BYTES);
+    if (model == nullptr) {
+        Serial.println("[ERROR] GetModel returned nullptr — check model bytes");
+        return false;
+    }
+    if (model->version() == 0) {
+        Serial.println("[ERROR] TFLite model version invalid");
         return false;
     }
 
@@ -172,7 +175,7 @@ bool setupTFLite() {
 
 // ── Inference ──────────────────────────────────────────────────────────────────
 
-int runInference() {
+int runInference(float* out_confidence) {
     if (circular_buf.available() < WINDOW_SIZE) return -1;
 
     // Build window from circular buffer
@@ -230,6 +233,10 @@ int runInference() {
     // Argmax
     int pred = argmax_float(proba, NUM_CLASSES);
     inference_count++;
+
+    // Output confidence
+    if (out_confidence != nullptr) *out_confidence = proba[pred];
+
     return pred;
 }
 
@@ -257,11 +264,13 @@ void updateLED(int pred) {
 
 // ── Serial output ─────────────────────────────────────────────────────────────
 
-void printClass(int pred, float confidence = 1.0f) {
+void printClass(int pred, float confidence) {
     const char* names[5] = {"idle", "up", "down", "left", "right"};
     Serial.print("[GESTURE:");
     Serial.print(names[pred]);
-    Serial.print("] confidence=1.0 inference=");
+    Serial.print("] confidence=");
+    Serial.print(confidence, 3);
+    Serial.print(" inference=");
     Serial.print(inference_count);
     Serial.print(" sample=");
     Serial.println(sample_counter);
@@ -328,7 +337,8 @@ void loop() {
             (now - last_inference_ms) >= INFERENCE_INTERVAL_MS) {
             last_inference_ms = now;
 
-            int pred = runInference();
+            float confidence = 0.0f;
+            int pred = runInference(&confidence);
             if (pred >= 0 && pred <= 4) {
                 // Update prediction history (moving average smoothing)
                 prediction_history[pred_idx % MAX_PREDICTIONS] = pred;
@@ -353,7 +363,7 @@ void loop() {
                 // Serial output (rate-limited)
                 if (now - last_serial_print_ms >= CLASSIFICATION_OUT_RATE_MS) {
                     last_serial_print_ms = now;
-                    printClass(smoothed);
+                    printClass(smoothed, confidence);
                 }
             }
         }

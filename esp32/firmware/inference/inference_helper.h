@@ -49,10 +49,6 @@ struct CircularBuffer {
     inline uint16_t available() const { return count; }
 };
 
-// ── Feature extraction ─────────────────────────────────────────────────────
-
-#define NUM_FEATURES  79   // from config.py — MUST match inference_config.h
-
 struct FeatureBuffer {
     float features[NUM_FEATURES];
     bool valid = false;
