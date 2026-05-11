@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyo
+.venv/
+venv/
+env/
+.Python
+*.egg-info/
+.pytest_cache/
+
+# Data (raw/intermediate datasets - keep folder structure via .gitkeep if needed)
+data/raw/*
+data/cleaned/*
+data/processed/*
+!data/raw/.gitkeep
+!data/cleaned/.gitkeep
+!data/processed/.gitkeep
+
+# Model artifacts
+*.h5
+*.keras
+*.tflite
+*.pb
+
+# Editor / IDE
+.vscode/
+.idea/
+.claude/
+.cursor/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Arduino build output
+build/
+*.bin
+*.elf
+*.hex
+*.map
