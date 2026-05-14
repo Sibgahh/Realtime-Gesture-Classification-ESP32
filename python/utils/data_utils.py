@@ -178,4 +178,4 @@ def tflite_to_c_array(tflite_path: str | Path, output_header: str | Path,
     with open(Path(output_header), 'w', encoding='utf-8') as f:
         f.write('\n'.join(lines) + '\n')
 
-    print(f"  → {Path(output_header).name}")
+    print(f"  -> {Path(output_header).name}")

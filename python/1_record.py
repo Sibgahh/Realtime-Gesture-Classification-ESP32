@@ -169,6 +169,10 @@ def run(args):
             row['_label'] = current_label
             buffer.append(row)
 
+            # Debug: log buffer size every 100 rows
+            if buffer._buf.__len__() % 100 == 0 and buffer._buf.__len__() > 0:
+                log.info(f"[DEBUG] Buffer has {buffer._buf.__len__()} rows buffered, recording={recording}")
+
             # Print live preview every 50 samples
             if not recording:
                 continue
@@ -206,12 +210,14 @@ def run(args):
 
             elif key == 'r':
                 with recording_lock:
+                    log.debug(f"Buffer count at stop: {buffer._buf.__len__()}")
                     if recording:
                         # Stop
                         serial_utils.send_command(ser, CMD_STOP)
                         recording = False
                         # Drain buffer
                         rows = buffer.drain()
+                        log.info(f"Drained {len(rows)} rows from buffer")
                         with open(csv_path, 'a', encoding='utf-8') as f:
                             for row in rows:
                                 f.write(make_csv_row(row) + '\n')

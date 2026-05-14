@@ -29,6 +29,7 @@ from tensorflow.keras import layers, models
 from tensorflow.keras.callbacks import EarlyStopping, ReduceLROnPlateau
 from tensorflow.keras.models import Sequential
 from sklearn.metrics import classification_report, confusion_matrix
+from sklearn.utils.class_weight import compute_class_weight
 
 import config
 from utils import data_utils
@@ -63,7 +64,7 @@ def make_callbacks(model_name: str, model_dir: Path) -> list:
         ReduceLROnPlateau(monitor='val_loss', factor=0.5, patience=5, min_lr=1e-6, verbose=1),
         keras.callbacks.ModelCheckpoint(
             model_dir / f'{model_name}_best.keras',
-            monitor='val_accuracy',
+            monitor='val_loss',           # ← was val_accuracy (volatile, causes early stops)
             save_best_only=True,
             verbose=0,
         ),
@@ -134,6 +135,15 @@ def train_model(model_fn, model_name: str, X_train, y_train, X_test, y_test,
     log.info(f"  Training: {model_name}")
     log.info(f"{'='*50}")
 
+    # ── Class weights (balanced — penalize over-represented classes less) ───
+    class_weights = compute_class_weight(
+        class_weight='balanced',
+        classes=np.unique(y_train),
+        y=y_train,
+    )
+    class_weight_dict = dict(enumerate(class_weights))
+    log.info(f"  Class weights: {class_weight_dict}")
+
     t0 = time.time()
     model = model_fn(config.NUM_FEATURES, config.NUM_CLASSES)
     model.compile(
@@ -145,6 +155,7 @@ def train_model(model_fn, model_name: str, X_train, y_train, X_test, y_test,
 
     history = model.fit(
         X_train, y_train,
+        class_weight=class_weight_dict,    # ← balanced class weighting
         validation_data=(X_test, y_test),
         epochs=config.EPOCHS,
         batch_size=config.BATCH_SIZE,

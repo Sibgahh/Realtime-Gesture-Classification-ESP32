@@ -1,9 +1,14 @@
-"""3_preprocess.py — Windowing + feature extraction + train/test split.
+"""3_preprocess.py — Windowing + feature extraction + session-level split.
 
 Input:  data/cleaned/combined.csv
 Output: data/processed/{X_train,X_test,y_train,y_test}.npy
         data/processed/scaler_params.json
         data/processed/feature_windows.parquet  (optional — for inspection)
+
+KEY CHANGES vs v1:
+  - Split BEFORE windowing (session-level) to prevent data leakage.
+  - Scaler fit on TRAIN only, then applied to TEST.
+  - Session detection from timestamp gaps > 50ms.
 """
 
 import sys, os
@@ -11,12 +16,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__)))
 
 import argparse
 import logging
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler
 
 import config
@@ -88,11 +92,126 @@ def sliding_windows(data: np.ndarray, labels: np.ndarray,
         yield win, label
 
 
+# ── Data augmentation (applied to raw windows before feature extraction) ──────
+# Augmentation is ONLY applied to training data — test data is never augmented.
+
+def jitter(window: np.ndarray, sigma: float = 0.01) -> np.ndarray:
+    """Add Gaussian noise to simulate sensor drift."""
+    noise = np.random.randn(*window.shape).astype(np.float32) * sigma
+    return window + noise
+
+
+def time_shift(window: np.ndarray, max_shift: int = 5) -> np.ndarray:
+    """Cyclically shift the window (wrap-around) to simulate timing variation."""
+    shift = np.random.randint(-max_shift, max_shift + 1)
+    if shift == 0:
+        return window
+    return np.roll(window, shift, axis=0)
+
+
+def amplitude_scale(window: np.ndarray, scale_range: tuple = (0.90, 1.10)) -> np.ndarray:
+    """Multiply all sensor values by a random scale factor."""
+    scale = np.random.uniform(*scale_range)
+    return window * scale
+
+
+def channel_dropout(window: np.ndarray, drop_prob: float = 0.1) -> np.ndarray:
+    """Randomly zero out one axis channel (simulates partial sensor failure)."""
+    win = window.copy()
+    # Drop one axis randomly (0=ax, 1=ay, 2=az, 3=gx, 4=gy, 5=gz)
+    for sensor_start in (0, 6):  # palm channels (0-5), arm channels (6-11)
+        if np.random.rand() < drop_prob:
+            axis_to_drop = np.random.randint(0, 6)
+            win[:, sensor_start + axis_to_drop] = 0.0
+    return win
+
+
+def augment(window: np.ndarray, aug_prob: float = 0.5) -> np.ndarray:
+    """Apply a random subset of augmentations (applied probabilistically).
+
+    Each augmentation has ~50% chance of being applied.
+    Augmentations are applied to raw sensor data BEFORE feature extraction.
+    """
+    if np.random.rand() > aug_prob:
+        return window
+
+    win = window.copy()
+    if np.random.rand() < 0.6:  win = jitter(win, sigma=0.01)
+    if np.random.rand() < 0.4:  win = amplitude_scale(win)
+    if np.random.rand() < 0.3:  win = time_shift(win, max_shift=3)
+    if np.random.rand() < 0.15: win = channel_dropout(win, drop_prob=0.1)
+    return win
+
+
+def detect_sessions(df: pd.DataFrame, gap_ms: int = 50) -> list[tuple[int, int]]:
+    """Detect session boundaries from timestamp gaps > gap_ms.
+
+    Returns list of (start_row, end_row_exclusive) tuples.
+    """
+    ts = pd.to_numeric(df['timestamp'])
+    gaps = ts.diff()
+    break_indices = ts[gaps > gap_ms].index.tolist()
+    boundaries = [0] + break_indices + [len(df)]
+    sessions = [(boundaries[i], boundaries[i+1]) for i in range(len(boundaries)-1)]
+    return sessions
+
+
+def session_level_split(df: pd.DataFrame, sessions: list,
+                        train_ratio: float = 0.8,
+                        random_seed: int = 42):
+    """Split at the SESSION level to prevent data leakage.
+
+    Groups sessions by label, then splits within each label group so
+    all sessions of the same gesture are proportionally represented in
+    train and test. Windows from the same session never appear in both sets.
+    """
+    rng = np.random.RandomState(random_seed)
+
+    # Build session info
+    session_info = []
+    for idx, (start, end) in enumerate(sessions):
+        session_df = df.iloc[start:end]
+        label = Counter(session_df['label']).most_common(1)[0][0]
+        session_info.append({'idx': idx, 'start': start, 'end': end, 'label': label})
+
+    # Group by label
+    by_label = defaultdict(list)
+    for s in session_info:
+        by_label[s['label']].append(s)
+
+    train_rows = []
+    test_rows = []
+
+    for label, label_sessions in by_label.items():
+        n_sessions = len(label_sessions)
+        n_train = max(1, int(round(n_sessions * train_ratio)))
+        shuffled = sorted(label_sessions, key=lambda _: rng.rand())
+        for s in shuffled[:n_train]:
+            train_rows.append((s['start'], s['end']))
+        for s in shuffled[n_train:]:
+            test_rows.append((s['start'], s['end']))
+
+    # Sort to preserve temporal order within each split
+    train_rows.sort(key=lambda x: x[0])
+    test_rows.sort(key=lambda x: x[0])
+
+    train_df = pd.concat([df.iloc[s:e] for s, e in train_rows], ignore_index=True)
+    test_df  = pd.concat([df.iloc[s:e] for s, e in test_rows],  ignore_index=True)
+
+    log.info(f"  Session-level split:")
+    for label in sorted(by_label.keys()):
+        tr = sum(1 for s, e in train_rows if df.iloc[s:e]['label'].iloc[0] == label)
+        te = sum(1 for s, e in test_rows  if df.iloc[s:e]['label'].iloc[0] == label)
+        log.info(f"    {label}: {tr} sessions train, {te} sessions test")
+
+    return train_df, test_df
+
+
 # ── Main ──────────────────────────────────────────────────────────────────────
 
 def run(args):
-    in_csv   = Path(config.PATH_CLEANED) / 'combined.csv'
-    out_dir   = Path(config.PATH_PROCESSED)
+    in_csv = Path(config.PATH_CLEANED) / 'combined.csv'
+    out_dir = Path(config.PATH_PROCESSED)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     if not in_csv.exists():
@@ -104,57 +223,87 @@ def run(args):
     df = pd.read_csv(in_csv)
     log.info(f"  Rows: {len(df)}, Classes: {df['label'].nunique()}")
 
-    # ── Build (N, 12) sensor array ───────────────────���────────────────────
+    # ── Detect session boundaries ────────────────────────────────────────────
+    log.info("=== Detecting sessions (gap > 50ms) ===")
+    sessions = detect_sessions(df, gap_ms=50)
+    log.info(f"  Found {len(sessions)} sessions")
+    for i, (start, end) in enumerate(sessions):
+        labels = df.iloc[start:end]['label'].unique()
+        log.info(f"    Session {i+1:02d}: rows {start:>4}-{end:>4} "
+                 f"({end-start:>3} samples), labels: {list(labels)}")
+
+    # ── Session-level train/test split (prevents data leakage) ───────────────
+    log.info(f"\n=== Session-level train/test split "
+             f"({config.TRAIN_SPLIT*100:.0f}/{100-config.TRAIN_SPLIT*100:.0f}) ===")
+    train_df, test_df = session_level_split(
+        df, sessions,
+        train_ratio=config.TRAIN_SPLIT,
+        random_seed=config.RANDOM_SEED,
+    )
+    log.info(f"  Train: {len(train_df)} rows, Test: {len(test_df)} rows")
+
+    # Class distribution in raw splits
+    for lbl_name in config.LABELS:
+        train_cnt = int((train_df['label'] == lbl_name).sum())
+        test_cnt  = int((test_df['label']  == lbl_name).sum())
+        log.info(f"    {lbl_name:8s}: train={train_cnt:>4}, test={test_cnt:>4}")
+
+    # ── Build (N, 12) sensor arrays per split ───────────────────────────────
     palm_cols = config.SENSOR_COLUMNS['palm']
     arm_cols  = config.SENSOR_COLUMNS['arm']
     all_cols  = palm_cols + arm_cols
 
-    sensor_data = df[all_cols].values.astype(np.float32)
-    label_array = df['label'].map(config.LABEL_TO_IDX).values.astype(np.int32)
+    train_data   = train_df[all_cols].values.astype(np.float32)
+    train_labels = train_df['label'].map(config.LABEL_TO_IDX).values.astype(np.int32)
+    test_data    = test_df[all_cols].values.astype(np.float32)
+    test_labels  = test_df['label'].map(config.LABEL_TO_IDX).values.astype(np.int32)
 
-    log.info(f"  Sensor array shape: {sensor_data.shape}")
+    log.info(f"  Train sensor array: {train_data.shape}")
+    log.info(f"  Test  sensor array: {test_data.shape}")
 
     # ── Sliding windows → feature vectors ─────────────────────────────────
     log.info(f"=== Windowing: size={config.WINDOW_SIZE}, step={config.STEP_SIZE} ===")
-    X_list, y_list = [], []
-    for win, lbl in sliding_windows(sensor_data, label_array,
+    X_list_train, y_list_train = [], []
+    for win, lbl in sliding_windows(train_data, train_labels,
                                     config.WINDOW_SIZE, config.STEP_SIZE):
-        feat = extract_features(win)
-        X_list.append(feat)
-        y_list.append(lbl)
+        # Apply augmentation to raw window (before feature extraction)
+        win_aug = augment(win)
+        X_list_train.append(extract_features(win_aug))
+        y_list_train.append(lbl)
 
-    X = np.array(X_list, dtype=np.float32)
-    y = np.array(y_list, dtype=np.int32)
-    log.info(f"  Windows: {X.shape[0]}, Features per window: {X.shape[1]}")
+    # No augmentation for test data
+    X_list_test, y_list_test = [], []
+    for win, lbl in sliding_windows(test_data, test_labels,
+                                    config.WINDOW_SIZE, config.STEP_SIZE):
+        X_list_test.append(extract_features(win))
+        y_list_test.append(lbl)
 
-    # ── Normalize (StandardScaler — fit on full set before split) ──────────
-    log.info("=== Normalizing (StandardScaler) ===")
-    scaler = StandardScaler()
-    X_scaled = scaler.fit_transform(X).astype(np.float32)
-    log.info(f"  Scaler fit on {X_scaled.shape[0]} samples")
-    log.info(f"  Feature means (should be ~0): {X_scaled.mean(axis=0)[:5]}")
-    log.info(f"  Feature stds  (should be ~1): {X_scaled.std (axis=0)[:5]}")
+    X_train = np.array(X_list_train, dtype=np.float32)
+    y_train = np.array(y_list_train, dtype=np.int32)
+    X_test  = np.array(X_list_test,  dtype=np.float32)
+    y_test  = np.array(y_list_test,  dtype=np.int32)
+    log.info(f"  Train windows: {X_train.shape[0]}, Test windows: {X_test.shape[0]}")
 
-    # ── Train/test split ────────────────────────────────────────────────────
-    log.info(f"=== Train/test split ({config.TRAIN_SPLIT*100:.0f}/{100-config.TRAIN_SPLIT*100:.0f}) ===")
-    X_train, X_test, y_train, y_test = train_test_split(
-        X_scaled, y,
-        train_size=config.TRAIN_SPLIT,
-        random_state=config.RANDOM_SEED,
-        stratify=y,
-    )
-    log.info(f"  Train: {X_train.shape[0]} windows, Test: {X_test.shape[0]} windows")
-
-    # Class distribution in train/test
-    for lbl_name, lbl_idx in config.LABEL_TO_IDX.items():
-        train_cnt = int((y_train == lbl_idx).sum())
-        test_cnt  = int((y_test  == lbl_idx).sum())
+    # Class distribution in windowed splits
+    log.info("  Window class distribution:")
+    for lbl_name in config.LABELS:
+        train_cnt = int((y_train == config.LABEL_TO_IDX[lbl_name]).sum())
+        test_cnt  = int((y_test  == config.LABEL_TO_IDX[lbl_name]).sum())
         log.info(f"    {lbl_name:8s}: train={train_cnt:>4}, test={test_cnt:>4}")
+
+    # ── Normalize (StandardScaler — fit on TRAIN only, apply to TEST) ───────
+    log.info("=== Normalizing (StandardScaler, fit on train only) ===")
+    scaler = StandardScaler()
+    X_train_scaled = scaler.fit_transform(X_train).astype(np.float32)
+    X_test_scaled  = scaler.transform(X_test).astype(np.float32)
+    log.info(f"  Scaler fit on {X_train_scaled.shape[0]} train samples")
+    log.info(f"  Feature means (train, ~0): {X_train_scaled.mean(axis=0)[:5].round(3)}")
+    log.info(f"  Feature stds  (train, ~1): {X_train_scaled.std (axis=0)[:5].round(3)}")
 
     # ── Save ──────────────────────────────────────────────────────────────
     log.info("=== Saving processed arrays ===")
     data_utils.save_npy_arrays(
-        X_train, X_test, y_train, y_test,
+        X_train_scaled, X_test_scaled, y_train, y_test,
         out_dir
     )
 
@@ -168,10 +317,10 @@ def run(args):
     data_utils.save_json(scaler_params, out_dir / 'scaler_params.json')
     log.info(f"  Saved scaler params: {out_dir / 'scaler_params.json'}")
 
-    # Feature window metadata (optional — inspect with pandas)
-    log.info("=== Feature extraction summary ===")
+    # Feature extraction summary
+    log.info("=== Feature extraction summary (train) ===")
     for i, name in enumerate(config.FEATURE_NAMES[:6]):
-        log.info(f"  Feature[{i:02d}]: {name:20s}  mean={X[:, i].mean():+.3f}  std={X[:, i].std():.3f}")
+        log.info(f"  Feature[{i:02d}]: {name:20s}  mean={X_train[:, i].mean():+.3f}  std={X_train[:, i].std():.3f}")
 
     log.info("=== Preprocessing complete ===")
     log.info(f"  Next: run python 4_train.py to train the 3 models.")
